@@ -246,7 +246,7 @@ void BQ79600::BalanceCells(uint8_t mode, size_t stack, const size_t targetCells[
     
     
     //  2. เขียนค่าเวลาลง CB_CELLx_CTRL สำหรับทุก cell
-    Serial.println("\nConfiguring cell balance time:");
+    //Serial.println("\nConfiguring cell balance time:");
     
     for (int i = 0; i < NumCellsSeries; i++) {
         // คำนวณ register address (CB_CELL1_CTRL - i)
@@ -271,10 +271,10 @@ void BQ79600::BalanceCells(uint8_t mode, size_t stack, const size_t targetCells[
         // set time to balance
         if (shouldBalance) {
             data_arr_[0] = 0x04;  // 300 seconds (balance ON)
-            Serial.printf("   Cell %d → Balancing ON  (Reg 0x%04X, Time: 0x04)\n", i, static_cast<uint16_t>(reg));
+            //Serial.printf("   Cell %d → Balancing ON  (Reg 0x%04X, Time: 0x04)\n", i, static_cast<uint16_t>(reg));
         } else {
             data_arr_[0] = 0x00;  // 0 seconds (balance OFF)
-            Serial.printf("   Cell %d → Balancing OFF (Reg 0x%04X, Time: 0x00)\n", i, static_cast<uint16_t>(reg));
+            //Serial.printf("   Cell %d → Balancing OFF (Reg 0x%04X, Time: 0x00)\n", i, static_cast<uint16_t>(reg));
         }
         
         // send command to IC
@@ -293,18 +293,18 @@ void BQ79600::BalanceCells(uint8_t mode, size_t stack, const size_t targetCells[
     Serial.println("  ✓ Set DEV_CONF = 0x14 (CBFET config)"); */
     
     //  5. ตั้งค่า OV/UV mode (OVUV_CTRL)
-    data_arr_[0] = 0x05;  // Run OV and UV round robin
+    /* data_arr_[0] = 0x05;  // Run OV and UV round robin
     sendCommandTo(RequestType::SingleWrite, 1, stack, RegisterAddress::OVUV_CTRL, data_arr_);
-    Serial.println("   Set OVUV_CTRL = 0x05 (OV/UV round robin)");
+    Serial.println("   Set OVUV_CTRL = 0x05 (OV/UV round robin)"); */
     
     //  6. เริ่ม balancing (BAL_CTRL2)
     data_arr_[0] = 0x22;  // Base config: FLTSTOP_EN, BAL_GO, OTCB_EN
     
     if (mode == 1) {
         data_arr_[0] |= (1 << 0);  // เพิ่ม Auto mode
-        Serial.println("   Set BAL_CTRL2 = 0x23 (Auto balancing mode)");
+        //Serial.println("   Set BAL_CTRL2 = 0x23 (Auto balancing mode)");
     } else {
-        Serial.println("   Set BAL_CTRL2 = 0x22 (Manual balancing mode)");
+        //Serial.println("   Set BAL_CTRL2 = 0x22 (Manual balancing mode)");
     }
     
     sendCommandTo(RequestType::SingleWrite, 1, stack, RegisterAddress::BAL_CTRL2, data_arr_);
@@ -323,7 +323,7 @@ void BQ79600::pauseBalanceCells(uint8_t stack) {
 
     data_arr_[0] = response[4] | (1 << 6); // Set PAUSE bit
     sendCommandTo(RequestType::SingleWrite, 1, stack, RegisterAddress::BAL_CTRL2, data_arr_);
-    delay(1);
+    
     
     Serial.println("===========================================\n");
 }
@@ -364,7 +364,7 @@ void BQ79600::config_OV_UV(){
     sendCommandTo(RequestType::StackWrite, 1, DEV_ADDR, RegisterAddress::UV_DISABLE2 , data_arr_);
 
     // configures mode of OV/UV detection  
-    data_arr_[0] = 0x05; // Run the OV and UV round robin and Go
+    data_arr_[0] = 0x00; // Run the OV and UV round robin and Go
     sendCommandTo(RequestType::StackWrite, 1, DEV_ADDR, RegisterAddress::OVUV_CTRL , data_arr_);
     Serial.println("  ");
     Serial.println(" OV/UV configured ");
@@ -428,7 +428,7 @@ void BQ79600::get_data() {
             size_t response_size = NumSegments * NumCellsSeries * 2;
             parseCellVoltages(response, response_size, voltages, NumSegments, NumCellsSeries);
         }
-        delayMicroseconds(500);
+        //delayMicroseconds(500);
         
         // ---------- 2. Read TSREF ----------
         /* Serial.println("--------------------------------");
@@ -440,7 +440,7 @@ void BQ79600::get_data() {
             size_t response_size = NumSegments * 2;
             parseTSREF(response, response_size, tsref, NumSegments);
         }
-        delayMicroseconds(500);
+        //delayMicroseconds(500);
         
         // ---------- 3. Read BUSBAR (Top Stack Only) ----------
         /* Serial.println("--------------------------------");
@@ -450,12 +450,12 @@ void BQ79600::get_data() {
         
         if (ok) {
             busbar_top = parseBUSBAR_Single(response, sizeof(response));
-            Serial.printf("Top Stack BUSBAR: %.2f mV\n", busbar_top);
+            //Serial.printf("Top Stack BUSBAR: %.2f mV\n", busbar_top);
         } else {
             Serial.println("⚠️ Failed to read BUSBAR from Top Stack!");
             busbar_top = -999.0;
         }
-        delayMicroseconds(500);
+        //delayMicroseconds(500);
         
         // ---------- 4. Read GPIO Temp ----------
         /* Serial.println("--------------------------------");
@@ -468,7 +468,7 @@ void BQ79600::get_data() {
             size_t response_size = NumSegments * NumThermistors * 2;
             parseTemp(response, response_size, tsref, gpioTemps, NumSegments, NumThermistors);
         }
-        delayMicroseconds(1000);
+        //delayMicroseconds(1000);
         
         // ---------- 5. Read Die Temp ----------
         /* Serial.println("");
@@ -481,7 +481,7 @@ void BQ79600::get_data() {
             size_t response_size = NumSegments * 2;
             parsedie_Temp(response, response_size, dieTemps, NumSegments);
         }
-        delayMicroseconds(500);
+        //delayMicroseconds(500);
         
         // ✅ เก็บข้อมูลลง Circular Buffers
         for (uint8_t stack = 0; stack < NumSegments; ++stack) {
@@ -505,7 +505,7 @@ void BQ79600::get_data() {
             }
         }
         
-        Serial.printf("=== Round %d Complete ===\n\n", round + 1);
+        //Serial.printf("=== Round %d Complete ===\n\n", round + 1);
     }
     
     //  คำนวณค่าเฉลี่ยและเก็บลง batteryData_pack
@@ -528,7 +528,7 @@ void BQ79600::get_data() {
         // Busbar (Top Stack Only)
         if (stack == NumSegments - 1) {
             batteryData_pack[stack].busbarVolt = getAverageBusbar(stack);
-            Serial.printf("Stack %d Busbar: %.2f mV\n", stack, batteryData_pack[stack].busbarVolt);
+            //Serial.printf("Stack %d Busbar: %.2f mV\n", stack, batteryData_pack[stack].busbarVolt);
         } else {
             batteryData_pack[stack].busbarVolt = 0.0;
         }
@@ -665,32 +665,6 @@ double BQ79600::parseBUSBAR_Single(const uint8_t response[], size_t response_siz
     uint16_t rawValue = (response[4] << 8) | response[5];
     return convertTo_BUSBARVolt(rawValue) * 1000.0;  // Convert to mV
 }
-
-//  Stack Read
-/* std::vector<double> BQ79600::parseBUSBAR(const std::vector<byte>& response, uint8_t numStacks) {
-    std::vector<double> BUSBAR(numStacks);
-    
-    const size_t dataSizePerStack = 2;  //  ไม่รวม header/CRC
-    
-    if (response.size() < dataSizePerStack * numStacks) {
-        Serial.printf("⚠️ parseBUSBAR: Response too small (%d bytes, expected %d)\n", 
-                      response.size(), dataSizePerStack * numStacks);
-        return BUSBAR;
-    }
-
-    for (uint8_t stack = 0; stack < numStacks; ++stack) {
-        size_t index = stack * dataSizePerStack;
-        
-        uint16_t raw = (response[index] << 8) | response[index + 1];
-        double BUSBAR_volt = convertTo_BUSBARVolt(raw) * 1000.0;  // mV
-        
-        BUSBAR[stack] = BUSBAR_volt;
-        Serial.printf("Stack %d BUSBAR: %.2f mV (raw: 0x%04X)\n", stack, BUSBAR_volt, raw);
-    }
-
-    return BUSBAR;
-} */
-
 
 void BQ79600::parseCellVoltages(const uint8_t response[], size_t response_size,double voltages[][MAX_CELLS_PER_STACK], uint8_t numStacks, uint8_t numCells) {
     
@@ -1222,7 +1196,7 @@ bool BQ79600::sendAndReceive(RequestType req_type, byte data_size, byte dev_addr
     } */
     data_arr_[0] = data_size - 1; // Dummy data for read
     sendCommandTo(req_type, 1 , dev_addr, reg_addr, data_arr_);
-    delayMicroseconds(500); // 
+    //delayMicroseconds(500); // 
         if (isSingle) {
             return receiveResponse(response, expected_response_len, 500);
         }
@@ -2397,8 +2371,8 @@ void BQ79600::clearFault() {
     data_arr_[0] = 0xFF;
     sendCommandTo(RequestType::SingleWrite, 1, DEV_ADDR , RegisterAddress::FAULT_RST , data_arr_); 
 
-    Serial.println("All Faults Cleared!");
-    Serial.println("");
+    /* Serial.println("All Faults Cleared!");
+    Serial.println(""); */
 }
 
 bool BQ79600::validateCRC(uint8_t frame[], size_t frame_size) {

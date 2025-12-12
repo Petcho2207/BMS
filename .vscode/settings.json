@@ -47,5 +47,6 @@
         "streambuf": "cpp",
         "cinttypes": "cpp",
         "typeinfo": "cpp"
-    }
+    },
+    "cmake.sourceDirectory": "C:/Users/USER/Documents/PlatformIO/Projects/BQ79600/lib/Open-SAE-J1939"
 }

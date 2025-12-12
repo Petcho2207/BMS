@@ -67,6 +67,8 @@ private:
     bool prot_limits_receiving;
     
     uint16_t calculateCRC(const void* data, size_t len);
+    uint16_t crcHardwareConfigPayload();
+    uint16_t crcProtectionLimitsPayload();
     
 public:
     BMSConfigManager();

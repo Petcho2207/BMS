@@ -5,6 +5,7 @@
 #include "BMSConfig.h"
 #include "shared_data.h"
 #include "rtos_config.h"
+#include <Preferences.h>
 
 // ========== Global Objects ==========
 BQ79600 *bms = nullptr;
@@ -13,13 +14,17 @@ MCP2515 mcp2515(5);        // CS pin
 BMSConfigManager configManager;
 BQ79600config config;
 
+
 // ========== Shared Variables (Protected by Mutex) ==========
 volatile State currentState = Active;
 volatile State wasState = Active;
+//volatile bool fault_alert_sent = false;
+volatile bool newDataReady = false;  // Flag สำหรับบอกว่ามีข้อมูลใหม่
 Stack_data extremaList[MAX_STACKS];
-uint8_t statusFault = 0x00;
+uint8_t statusBMS [MAX_STACKS];
+uint8_t system_fault;
 float Vref[MAX_STACKS];
-bool ready_balance = true;
+bool ready_balance = false;
 bool balancing_complete = true;
 bool balance_flag[MAX_STACKS];
 uint8_t currentlyBalancingCellsCount[MAX_STACKS];
@@ -63,6 +68,12 @@ bool checkHardwareFaults();
 void bms_balancing(uint8_t numStacks);
 bool status_balancing(uint8_t numStacks);
 uint8_t voltageToHex(float Vmin);
+void sendFaultAlert(uint8_t fault_type, uint8_t stack_index, float value, float limit);
+void sendCellVoltages(uint8_t stack_index, uint8_t cell_group);
+void sendTemperature(uint8_t stack_index);
+void sendStackSummary(uint8_t stack_index);
+bool processConfigFrame_7E0(const struct can_frame &frame);
+void wipeBmsConfigNVS();
 
 // Interrupt handler
 volatile bool interruptTriggered = false;
@@ -87,79 +98,92 @@ void IRAM_ATTR handleInterrupt() {
 void Task_CAN(void *pvParameters) {
     struct can_frame frame;
     BMS_Data_Packet packet;
+    State previousState = Active;
     
-    // Print task start message (with mutex protection)
-    if (xSemaphoreTake(xMutex_Serial, pdMS_TO_TICKS(100)) == pdTRUE) {
-        Serial.println("[CAN] Task started on Core 0");
-        xSemaphoreGive(xMutex_Serial);
-    }
-    
-    // Timing variables
-    TickType_t xLastCANCheck = xTaskGetTickCount();
-    const TickType_t xCANCheckInterval = pdMS_TO_TICKS(50);  // Check every 50 ms
+    // เอา timing variables ออก (ไม่ใช้แล้ว)
+    // TickType_t xLastBroadcast = xTaskGetTickCount();
+    // const TickType_t xBroadcastInterval = pdMS_TO_TICKS(50);
     
     while (1) {
-        // ===== CAN RX: Check for incoming messages =====
-        if (xSemaphoreTake(xMutex_SPI, pdMS_TO_TICKS(10)) == pdTRUE) {
-            // Read CAN message (non-blocking)
-            if (mcp2515.readMessage(&frame) == MCP2515::ERROR_OK) {
-                // Check if config message (ID: 0x700)
-                if (frame.can_id == 0x700) {
-                    // Send to Config Task via queue
-                    xQueueSend(xQueue_CAN_to_Config, &frame, 0);  // Don't block
-                    
-                    // Debug print (with mutex)
-                    if (xSemaphoreTake(xMutex_Serial, pdMS_TO_TICKS(50)) == pdTRUE) {
-                        Serial.printf("[CAN] Config command received (ID: 0x%03X)\n", frame.can_id);
-                        xSemaphoreGive(xMutex_Serial);
-                    }
-                }
+        // ===== CAN RX: ดึงเฟรมคอนฟิกเข้า Queue =====
+        if (xSemaphoreTake(xMutex_SPI, pdMS_TO_TICKS(5)) == pdTRUE) {
+            // ดึงทุกเฟรมที่มีค้างอยู่
+            while (mcp2515.readMessage(&frame) == MCP2515::ERROR_OK) {
+                // ถ้าต้องการกรอง ID ก็เช็ค frame.can_id ตรงนี้
+                xQueueSend(xQueue_CAN_to_Config, &frame, 0); // ไม่บล็อก
             }
             xSemaphoreGive(xMutex_SPI);
         }
+        // ===== 📡 รอ notification จาก Task_BMS =====
+        // รอจนกว่า Task_BMS จะแจ้งว่าข้อมูลใหม่พร้อม (timeout 50 ms)
+        uint32_t notifyValue = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(50));
         
-        // ===== CAN TX: Send BMS data =====
-        // Check if data available in queue (non-blocking)
-        if (xQueueReceive(xQueue_BMS_to_CAN, &packet, 0) == pdTRUE) {
-            // Take SPI mutex for CAN transmission
-            if (xSemaphoreTake(xMutex_SPI, pdMS_TO_TICKS(50)) == pdTRUE) {
-                // Prepare summary frame (high priority)
-                struct can_frame txFrame;
-                txFrame.can_id = 0x400 + (packet.stackIndex << 4);  // Base ID + stack offset
-                txFrame.can_dlc = 8;
-                
-                // Pack data: [totalV(2), current(2), vmin(2), vmax(2)]
-                uint16_t totalV = (uint16_t)(packet.total_voltage * 10.0f);   // 0.1V per LSB
-                int16_t curr = (int16_t)(packet.current * 10.0f);             // 0.1A per LSB
-                uint16_t vmin = (uint16_t)(packet.vmin * 1000.0f);            // mV
-                uint16_t vmax = (uint16_t)(packet.vmax * 1000.0f);            // mV
-                
-                txFrame.data[0] = (totalV >> 8) & 0xFF;  // Total voltage high byte
-                txFrame.data[1] = totalV & 0xFF;         // Total voltage low byte
-                txFrame.data[2] = (curr >> 8) & 0xFF;    // Current high byte (signed)
-                txFrame.data[3] = curr & 0xFF;           // Current low byte
-                txFrame.data[4] = (vmin >> 8) & 0xFF;    // Vmin high byte
-                txFrame.data[5] = vmin & 0xFF;           // Vmin low byte
-                txFrame.data[6] = (vmax >> 8) & 0xFF;    // Vmax high byte
-                txFrame.data[7] = vmax & 0xFF;           // Vmax low byte
-                
-                // Send CAN frame
-                mcp2515.sendMessage(&txFrame);
-                
-                // Release SPI mutex
-                xSemaphoreGive(xMutex_SPI);
-                
-                // Debug print (with mutex)
-                if (xSemaphoreTake(xMutex_Serial, pdMS_TO_TICKS(50)) == pdTRUE) {
-                    Serial.printf("[CAN] Sent data for Stack %d (V: %.1f, I: %.1f)\n",
-                                  packet.stackIndex, packet.total_voltage, packet.current);
-                    xSemaphoreGive(xMutex_Serial);
+        if (notifyValue > 0 && newDataReady ) {
+            // มีข้อมูลใหม่แล้ว เริ่มส่ง CAN
+            newDataReady = false;  // Clear flag
+            unsigned long canStart = millis();
+            // ===== ส่ง Stack Summary (0x200-0x205) =====
+            for (uint8_t i = 0; i < bms->NumSegments; i++) {
+                if (xSemaphoreTake(xMutex_SPI, pdMS_TO_TICKS(10)) == pdTRUE) {
+                    sendStackSummary(i);
+                    xSemaphoreGive(xMutex_SPI);
+                }
+                vTaskDelay(pdMS_TO_TICKS(10));  // ลดจาก 50 เป็น 10 ms
+            }
+            
+            // ===== ส่ง Temperature (0x400-0x405) =====
+            for (uint8_t i = 0; i < bms->NumSegments; i++) {
+                if (xSemaphoreTake(xMutex_SPI, pdMS_TO_TICKS(10)) == pdTRUE) {
+                    sendTemperature(i);
+                    xSemaphoreGive(xMutex_SPI);
+                }
+                vTaskDelay(pdMS_TO_TICKS(10));
+            }
+            
+            // ===== ส่ง Cell Voltage (0x600-0x61B) =====
+            for (uint8_t stack = 0; stack < bms->NumSegments; stack++) {
+                for (uint8_t group = 0; group < 3; group++) {
+                    if (xSemaphoreTake(xMutex_SPI, pdMS_TO_TICKS(10)) == pdTRUE) {
+                        sendCellVoltages(stack, group);
+                        xSemaphoreGive(xMutex_SPI);
+                    }
+                    vTaskDelay(pdMS_TO_TICKS(10));
                 }
             }
+            if (xSemaphoreTake(xMutex_SPI, pdMS_TO_TICKS(50)) == pdTRUE) {
+                struct can_frame clearFrame;
+                clearFrame.can_id = 0x700;
+                clearFrame.can_dlc = 8;
+                clearFrame.data[0] = statusBMS[0]; // send first stack status
+                clearFrame.data[1] = statusBMS[1];
+                clearFrame.data[2] = statusBMS[2];
+                clearFrame.data[3] = statusBMS[3];
+                clearFrame.data[4] = statusBMS[4];
+                clearFrame.data[5] = statusBMS[5];
+                clearFrame.data[6] = system_fault;
+                clearFrame.data[7] = 0x00;
+                
+                mcp2515.sendMessage(&clearFrame);
+                if (xSemaphoreTake(xMutex_Serial, pdMS_TO_TICKS(10)) == pdTRUE) {
+                    Serial.println("[CAN] 🚨 Send status...");
+                    xSemaphoreGive(xMutex_Serial);
+                }
+                xSemaphoreGive(xMutex_SPI);
+            }
+            
+            if (xSemaphoreTake(xMutex_Serial, pdMS_TO_TICKS(20)) == pdTRUE) {
+                Serial.println("[CAN] ✅ Broadcast complete");
+                xSemaphoreGive(xMutex_Serial);
+            }
+            unsigned long canEnd = millis();
+            if (xSemaphoreTake(xMutex_Serial, pdMS_TO_TICKS(50)) == pdTRUE) {
+                Serial.printf("[DEBUG] CAN send time: %lu ms\n", canEnd - canStart);
+                xSemaphoreGive(xMutex_Serial);
+            }
         }
+        // Timeout - ไม่มีข้อมูลใหม่ (อาจจะ Task_BMS ช้า)
+        vTaskDelay(pdMS_TO_TICKS(10));
         
-        // Delay until next check interval (precise timing)
-        vTaskDelayUntil(&xLastCANCheck, xCANCheckInterval);
     }
 }
 
@@ -176,45 +200,49 @@ void Task_Config(void *pvParameters) {
     while (1) {
         // Wait for config command from CAN Task (blocking)
         if (xQueueReceive(xQueue_CAN_to_Config, &frame, portMAX_DELAY) == pdTRUE) {
-            // Take config mutex
             if (xSemaphoreTake(xMutex_Config, pdMS_TO_TICKS(200)) == pdTRUE) {
-                // Process CAN command
-                bool ok = configManager.processCANCommand(
-                    frame.can_id,
-                    frame.data,
-                    frame.can_dlc
-                );
-                
+
+                bool ok = false;
+
+                // 1) ลองเช็คก่อนว่าเป็น 0x7E0 (โปรโตคอลพิเศษจาก esp1_main)
+                if (frame.can_id == 0x7E0) {
+                    ok = processConfigFrame_7E0(frame);
+                } else {
+                    // 2) อย่างอื่นใช้ processCANCommand เดิม
+                    ok = configManager.processCANCommand(
+                        frame.can_id,
+                        frame.data,
+                        frame.can_dlc
+                    );
+                    if (ok) {
+                        applyConfigToGlobals();
+                    }
+                }
+
                 if (ok) {
-                    // Debug print
                     if (xSemaphoreTake(xMutex_Serial, pdMS_TO_TICKS(50)) == pdTRUE) {
                         Serial.println("[Config] Config updated successfully");
                         xSemaphoreGive(xMutex_Serial);
                     }
-                    
-                    // Apply new config to global variables
-                    applyConfigToGlobals();
-                    
-                    // Check if hardware config changed (need BMS re-init)
+
+                    // ถ้าใช้ processConfigFrame_7E0 แล้วมันเรียก applyConfigToGlobals() ไปแล้ว
+                    // ตรงนี้อาจไม่ต้องเรียกซ้ำก็ได้ แต่เรียกซ้ำก็ไม่เสียหาย
+                    //applyConfigToGlobals();
+
                     if (configManager.needsRestart()) {
-                        // Notify BMS Task to re-initialize
                         xTaskNotifyGive(xHandle_BMS_Task);
-                        
-                        // Debug print
                         if (xSemaphoreTake(xMutex_Serial, pdMS_TO_TICKS(50)) == pdTRUE) {
                             Serial.println("[Config] Hardware config changed, notifying BMS Task");
                             xSemaphoreGive(xMutex_Serial);
                         }
                     }
                 } else {
-                    // Debug print error
                     if (xSemaphoreTake(xMutex_Serial, pdMS_TO_TICKS(50)) == pdTRUE) {
                         Serial.println("[Config] Failed to process command");
                         xSemaphoreGive(xMutex_Serial);
                     }
                 }
-                
-                // Release config mutex
+
                 xSemaphoreGive(xMutex_Config);
             }
         }
@@ -230,7 +258,7 @@ void Task_BMS(void *pvParameters) {
 
     // trigger variables for precise timing
     TickType_t xLastWakeTime = xTaskGetTickCount();
-    const TickType_t xFrequency = pdMS_TO_TICKS(1000);
+    const TickType_t xFrequency = pdMS_TO_TICKS(230);
     
     // Print task start message
     if (xSemaphoreTake(xMutex_Serial, pdMS_TO_TICKS(100)) == pdTRUE) {
@@ -257,7 +285,7 @@ void Task_BMS(void *pvParameters) {
                 }
             }
         }
-        
+        unsigned long bmsStart = millis();
         // Take BMS data mutex
         if (xSemaphoreTake(xMutex_BMS_Data, pdMS_TO_TICKS(100)) == pdTRUE) {
         
@@ -284,7 +312,7 @@ void Task_BMS(void *pvParameters) {
                     Serial.println("[BMS] Warning: UART mutex timeout");
                     xSemaphoreGive(xMutex_Serial);
                 }
-                xSemaphoreGive(xMutex_BMS_Data);
+                //xSemaphoreGive(xMutex_BMS_Data);
                 vTaskDelayUntil(&xLastWakeTime, xFrequency);
                 continue;
             }
@@ -293,7 +321,9 @@ void Task_BMS(void *pvParameters) {
             // Analyze per-stack statistics (ไม่ต้องล็อก UART!)
             AnalyzePerStackStats(extremaList, bms->NumSegments);
             
-            // ✅ Notify Safety Task: ข้อมูล BMS พร้อม (UART ว่างแล้ว)
+            // Notify Safety Task: ข้อมูล BMS พร้อม (UART ว่างแล้ว)
+            newDataReady = true;
+            xTaskNotifyGive(xHandle_CAN_Task);  // แจ้ง Task_CAN ว่ามีข้อมูลใหม่
             xTaskNotifyGive(xHandle_Safety_Task);
             
             // Send data to CAN Task (Core 0)
@@ -308,7 +338,7 @@ void Task_BMS(void *pvParameters) {
                 packet.temps[0] = bms->batteryData_pack[i].gpioTemps[0];
                 packet.temps[1] = bms->batteryData_pack[i].gpioTemps[1];
                 packet.dieTemp = bms->batteryData_pack[i].dieTemp;
-                packet.statusFault = statusFault;
+                //packet.statusFault = statusFault;
                 packet.timestamp = millis();
                 
                 xQueueSend(xQueue_BMS_to_CAN, &packet, 0);
@@ -317,6 +347,11 @@ void Task_BMS(void *pvParameters) {
             // Release BMS data mutex
             xSemaphoreGive(xMutex_BMS_Data);
         
+        }
+        unsigned long bmsEnd = millis();
+        if (xSemaphoreTake(xMutex_Serial, pdMS_TO_TICKS(50)) == pdTRUE) {
+            Serial.printf("[DEBUG] bms task time: %lu ms\n", bmsEnd - bmsStart);
+            xSemaphoreGive(xMutex_Serial);
         }
         
         // Precise delay until next read cycle
@@ -346,7 +381,9 @@ void Task_Safety(void *pvParameters) {
             }
             
             // ✅ บันทึก State ก่อน Fault
-            wasState = currentState;
+            if (currentState != Fault){
+                wasState = currentState;
+            }
             
             // Immediate safety action
             digitalWrite(Relay, LOW);
@@ -362,80 +399,79 @@ void Task_Safety(void *pvParameters) {
         
         // ===== Check based on current state =====
         if (currentState == Fault) {
+
             if (xHandle_Balance_Task != NULL) {
                 vTaskSuspend(xHandle_Balance_Task);
             }
+            
 
-            if (notifyValue > 0) {
-                if (xSemaphoreTake(xMutex_BMS_Data, pdMS_TO_TICKS(50)) == pdTRUE) {
-                    bool softwareFault = checkFaults();
-                    bool hardwareFault = false;
-
-                    hardwareFault = checkHardwareFaults();
-                        
+            if (xSemaphoreTake(xMutex_BMS_Data, pdMS_TO_TICKS(50)) == pdTRUE) {
+                bool hardwareFault = false;
+                bool softwareFault = false;
+                softwareFault = checkFaults();
+                //hardwareFault = checkHardwareFaults();
+                if (xSemaphoreTake(xMutex_Serial, pdMS_TO_TICKS(50)) == pdTRUE) {
+                        Serial.println("[Safety] clearFault");
+                        bms->clearFault();
+                        xSemaphoreGive(xMutex_Serial);
+                }
+                
+                xSemaphoreGive(xMutex_BMS_Data);    
                     
-                    xSemaphoreGive(xMutex_BMS_Data);
-                    
-                    // ✅ ถ้า Fault หาย → กลับไป State เดิม (wasState)
-                    if (!softwareFault && !hardwareFault) {
+                    //  ถ้า Fault หาย → กลับไป State เดิม (wasState)
+                    if (!softwareFault ) {
                         if (xSemaphoreTake(xMutex_Serial, pdMS_TO_TICKS(50)) == pdTRUE) {
                             Serial.printf("[Safety] Fault cleared! Returning to %s state\n",
                                           wasState == Balance ? "Balance" : "Active");
                             xSemaphoreGive(xMutex_Serial);
                         }
                         
-                        // Clear fault in BQ79600
-                        if (xSemaphoreTake(xMutex_BMS_UART, pdMS_TO_TICKS(100)) == pdTRUE) {
-                            bms->clearFault();
-                            xSemaphoreGive(xMutex_BMS_UART);
-                        }
-                        
                         // Recovery actions
                         digitalWrite(Relay, HIGH);
                         digitalWrite(Active_led, HIGH);
                         digitalWrite(Fault_led, LOW);
+                        // Reset statusBMS and system_fault
+                        for(uint8_t i = 0; i < bms->NumSegments; i++){
+                            statusBMS[i] = 0x00;
+                        }
+                        system_fault = 0x00;
+                        currentState = Active;
                         
-                        // ✅ กลับไป State เดิม (wasState)
-                        currentState = wasState;
-                        statusFault = 0x00;
+                        
                         
                         // Resume Balancing Task
                         if (xHandle_Balance_Task != NULL) {
                             vTaskResume(xHandle_Balance_Task);
                         }
                     } else {
-                        if (xSemaphoreTake(xMutex_Serial, pdMS_TO_TICKS(50)) == pdTRUE) {
+                        /* if (xSemaphoreTake(xMutex_Serial, pdMS_TO_TICKS(50)) == pdTRUE) {
                             Serial.println("[Safety] Fault still present");
                             xSemaphoreGive(xMutex_Serial);
-                        }
+                        } */
                     }
+                
                 }
-            }
         } else {
-            if (notifyValue > 0) {
-                if (xSemaphoreTake(xMutex_BMS_Data, pdMS_TO_TICKS(200)) == pdTRUE) {
+            /* if (notifyValue > 0) {
                     
-                    bool softwareFault = checkFaults();
-                    bool hardwareFault = false;
-                    hardwareFault = checkHardwareFaults();
-                    
+                bool hardwareFault = false;
+                bool softwareFault = false;
+                unsigned long tStart = millis();    
+                    if (xSemaphoreTake(xMutex_BMS_Data, pdMS_TO_TICKS(500)) == pdTRUE) {
+                        softwareFault = checkFaults();
+                        //hardwareFault = checkHardwareFaults();
+                        //bms->clearFault();
+                        xSemaphoreGive(xMutex_BMS_Data);
+                    }
                     
                     // ===== เช็คว่าต้อง Balance หรือไม่ =====
                     if (!softwareFault && !hardwareFault && currentState == Active) {
                         bool needBalance = false;
                         for (uint8_t i = 0; i < bms->NumSegments; i++) {
-                            if (extremaList[i].Vdiff > VoltDiffBalance) {
+                            if (extremaList[i].Vdiff > VoltDiffBalance && extremaList[i].current <= 2) {
                                 balance_flag[i] = true;
                                 needBalance = true;
                                 Vref[i] = extremaList[i].vmin;
-                                
-                                if (xSemaphoreTake(xMutex_Serial, pdMS_TO_TICKS(50)) == pdTRUE) {
-                                    Serial.printf("[Safety] Stack %d needs balancing (Vdiff: %.3f V > %.3f V)\n",
-                                                  i, extremaList[i].Vdiff, VoltDiffBalance);
-                                    Serial.printf("[Safety] Vref: %.3f V (Vmin: %.3f V)\n",
-                                                  Vref[i], extremaList[i].vmin);
-                                    xSemaphoreGive(xMutex_Serial);
-                                }
                             } else {
                                 balance_flag[i] = false;
                             }
@@ -469,8 +505,6 @@ void Task_Safety(void *pvParameters) {
                         }
                     }
                     
-                    xSemaphoreGive(xMutex_BMS_Data);
-                    
                     // ===== Safety Action (if any fault detected) =====
                     if (softwareFault || hardwareFault) {
                         if (xSemaphoreTake(xMutex_Serial, pdMS_TO_TICKS(50)) == pdTRUE) {
@@ -479,7 +513,10 @@ void Task_Safety(void *pvParameters) {
                         }
                         
                         // ✅ บันทึก State ก่อน Fault
-                        wasState = currentState;
+                        if (currentState != Fault){
+                            wasState = currentState;
+                        }
+                        
                         
                         // Safety action
                         digitalWrite(Relay, LOW);
@@ -491,11 +528,21 @@ void Task_Safety(void *pvParameters) {
                             vTaskSuspend(xHandle_Balance_Task);
                         }
                     }
+                    if (xSemaphoreTake(xMutex_Serial, pdMS_TO_TICKS(50)) == pdTRUE) {
+                            Serial.println("[Safety]  software detected!");
+                        xSemaphoreGive(xMutex_Serial);
+                    }
+                unsigned long tEnd = millis();
+                if (xSemaphoreTake(xMutex_Serial, pdMS_TO_TICKS(50)) == pdTRUE) {
+                    Serial.printf("[DEBUG] Task_Safety cycle time: %lu ms\n", tEnd - tStart);
+                    xSemaphoreGive(xMutex_Serial);
                 }
-            }
+                
+            } */
         }
         
-        vTaskDelay(pdMS_TO_TICKS(10));
+        
+        vTaskDelay(pdMS_TO_TICKS(100));
     } 
 }
 
@@ -504,6 +551,9 @@ void Task_Safety(void *pvParameters) {
 void Task_Balance(void *pvParameters) {
     TickType_t xLastBalanceCheck = xTaskGetTickCount();
     const TickType_t xBalanceInterval = pdMS_TO_TICKS(500);
+    TickType_t xLastLedToggle = xTaskGetTickCount();
+    const TickType_t xLedBlinkInterval = pdMS_TO_TICKS(500);
+    bool ledState = false;
     
     if (xSemaphoreTake(xMutex_Serial, pdMS_TO_TICKS(100)) == pdTRUE) {
         Serial.println("[Balance] Task started on Core 1");
@@ -532,7 +582,12 @@ void Task_Balance(void *pvParameters) {
         }
         
         // Blink LED
-        digitalWrite(Active_led, !digitalRead(Active_led));
+        TickType_t xCurrentTime = xTaskGetTickCount();
+        if ((xCurrentTime - xLastLedToggle) >= xLedBlinkInterval) {
+            ledState = !ledState;
+            digitalWrite(Active_led, ledState ? HIGH : LOW);
+            xLastLedToggle = xCurrentTime;  // ✅ อัพเดทเวลาล่าสุด
+        }
         
         // อ่าน NumSegments
         uint8_t numStacks = 0;
@@ -685,7 +740,7 @@ void Task_Balance(void *pvParameters) {
                 if (xSemaphoreTake(xMutex_BMS_UART, pdMS_TO_TICKS(100)) == pdTRUE) {
                     // ✅ เช็คอีกครั้งภายใน UART Mutex (critical section)
                     if (currentState == Balance) {
-                        bms_balancing(numStacks);
+                        //bms_balancing(numStacks);
                         isBalancing = true;
                         wasBalancing = true;
                         
@@ -727,7 +782,7 @@ void setup() {
     // Initialize serial (blocking until ready)
     Serial.begin(115200);
     while (!Serial);
-    
+    //wipeBmsConfigNVS();
     Serial.println("\n========================================");
     Serial.println("BMS Dual-Core FreeRTOS System Starting");
     Serial.println("========================================\n");
@@ -750,6 +805,8 @@ void setup() {
     mcp2515.setNormalMode();
     Serial.println("[Init] MCP2515 ready");
     
+    
+    // ===== จบส่วนเพิ่ม =====
     // Initialize BQ79600 UART
     Serial.println("[Init] Configuring BQ79600 UART...");
     mySerial.begin(1000000, SERIAL_8N1, 16, 17);  // 1 Mbps, RX=16, TX=17
@@ -797,22 +854,22 @@ void setup() {
         "CAN_Task",                  // Task name
         4096,                        // Stack size (bytes)
         NULL,                        // Parameters
-        3,                           // Priority (0-5, higher = more important)
+        5,                           // Priority (0-5, higher = more important)
         &xHandle_CAN_Task,           // Task handle
         0                            // Core 0
     );
-    Serial.println("[RTOS]   - CAN_Task created (Core 0, Priority 3)");
+    Serial.println("[RTOS]   - CAN_Task created (Core 0, Priority 5)");
     
     xTaskCreatePinnedToCore(
         Task_Config,
         "Config_Task",
         4096,
         NULL,
-        2,
+        3,
         &xHandle_Config_Task,
         0                            // Core 0
     );
-    Serial.println("[RTOS]   - Config_Task created (Core 0, Priority 2)");
+    Serial.println("[RTOS]   - Config_Task created (Core 0, Priority 3)");
     
     // ========== Create Tasks (Core 1: BMS Control) ==========
     Serial.println("\n[RTOS] Creating Core 1 tasks (BMS Control)...");
@@ -837,7 +894,7 @@ void setup() {
         &xHandle_Safety_Task,
         1                            // Core 1
     );
-    Serial.println("[RTOS]   - Safety_Task created (Core 1, Priority 5)");
+    Serial.println("[RTOS]   - Safety_Task created (Core 1, Priority 4)");
     
     xTaskCreatePinnedToCore(
         Task_Balance,
@@ -950,12 +1007,41 @@ void applyConfigToGlobals() {
 }
 
 void AnalyzePerStackStats(Stack_data result[], uint8_t numStacks) {
+    static unsigned long lastCurrentUpdate = 0;
+    unsigned long now = millis();
+    // Calculate current from last stack's busbar voltage
+    if (numStacks > 0) {
+        uint8_t lastStackIndex = 0;
+        float busbarVolt = bms->batteryData_pack[lastStackIndex].busbarVolt;  // mV
+        float current = busbarVolt / config.shunt_resistance;
+        for (uint8_t i = 0; i < numStacks; i++) {
+            result[i].current = current;
+        }
+    }
+    // Debug print current calculation
+        /* if (xSemaphoreTake(xMutex_Serial, pdMS_TO_TICKS(50)) == pdTRUE) {
+            Serial.println("\n=== Current Calculation ===");
+            Serial.printf("Shunt R: %.6f mOhm\n", config.shunt_resistance);
+            Serial.printf("Busbar Voltage (Stack %d): %.3f mV\n", lastStackIndex, busbarVolt);
+            Serial.printf("Current: %.3f A\n", current);
+            Serial.println("===========================\n");
+            xSemaphoreGive(xMutex_Serial);
+        } */
+    // วัดเวลาระหว่างการอัพเดท current รอบก่อนกับรอบนี้
+    if (lastCurrentUpdate != 0) {
+        unsigned long dt = now - lastCurrentUpdate;
+        if (xSemaphoreTake(xMutex_Serial, pdMS_TO_TICKS(50)) == pdTRUE) {
+            Serial.printf("[SOC] Δt current update: %lu ms\n", dt);
+            xSemaphoreGive(xMutex_Serial);
+        }
+    }
+    lastCurrentUpdate = now;
     // Loop through all stacks
     for (uint8_t stackIndex = 0; stackIndex < numStacks; stackIndex++) {
         const StackData& stack = bms->batteryData_pack[stackIndex];
         Stack_data& extrema = result[stackIndex];
         
-        // Reset values for this stack
+        // Reset values for this stackIII
         extrema.vmin = 999.0f;
         extrema.vmax = 0.0f;
         extrema.vminCellsCount = 0;
@@ -999,7 +1085,7 @@ void AnalyzePerStackStats(Stack_data result[], uint8_t numStacks) {
         
         // Debug print (with mutex protection)
                 
-        if (xSemaphoreTake(xMutex_Serial, pdMS_TO_TICKS(50)) == pdTRUE) {
+        /* if (xSemaphoreTake(xMutex_Serial, pdMS_TO_TICKS(50)) == pdTRUE) {
             
             // ✅ หัวข้อ Stack
             Serial.printf("\n=== Stack %d ===\n", stackIndex);
@@ -1041,128 +1127,73 @@ void AnalyzePerStackStats(Stack_data result[], uint8_t numStacks) {
             Serial.println("====================\n");
             
             xSemaphoreGive(xMutex_Serial);
-        }
+        } */
     }
     
-    // Calculate current from last stack's busbar voltage
-    if (numStacks > 0) {
-        uint8_t lastStackIndex = 0;
-        float busbarVolt = bms->batteryData_pack[lastStackIndex].busbarVolt;  // mV
-        
-        // Current = Voltage / Resistance (I = V / R)
-        // busbarVolt: mV, shunt_resistance: mOhm -> Current: A
-        float current = busbarVolt / config.shunt_resistance;
-        
-        // Copy current to all stacks
-        for (uint8_t i = 0; i < numStacks; i++) {
-            result[i].current = current;
-        }
-        
-        // Debug print current calculation
-        if (xSemaphoreTake(xMutex_Serial, pdMS_TO_TICKS(50)) == pdTRUE) {
-            Serial.println("\n=== Current Calculation ===");
-            Serial.printf("Shunt R: %.6f mOhm\n", config.shunt_resistance);
-            Serial.printf("Busbar Voltage (Stack %d): %.3f mV\n", lastStackIndex, busbarVolt);
-            Serial.printf("Current: %.3f A\n", current);
-            Serial.println("===========================\n");
-            xSemaphoreGive(xMutex_Serial);
-        }
-    }
+    
+    
 }
 
 bool checkFaults() {
-    // Check interrupt flag first
-    /* if (interruptTriggered) {
-        if (xSemaphoreTake(xMutex_Serial, pdMS_TO_TICKS(50)) == pdTRUE) {
-            Serial.println("[Fault] Interrupt triggered!");
-            xSemaphoreGive(xMutex_Serial);
-        }
-        interruptTriggered = false;
-        return true;
-    } */
-    
+    bool faultDetected = false;
+    uint8_t bf_system_fault = 0x00;
+    uint8_t bf_status[MAX_STACKS] = {0x00};
     // Check all stacks for faults
     for (uint8_t i = 0; i < bms->NumSegments; i++) {
         // Overcurrent check
-        if (extremaList[i].current >= current_max) {
-            if (xSemaphoreTake(xMutex_Serial, pdMS_TO_TICKS(50)) == pdTRUE) {
-                Serial.printf("[Fault] Stack %d: Overcurrent (%.1f A >= %.1f A)\n",
-                              i, extremaList[i].current, current_max);
-                xSemaphoreGive(xMutex_Serial);
-            }
-            return true;
+        if (extremaList[i].current >= current_max || extremaList[i].current <= -current_max) {
+            
+            bf_status[i] |= (1 << 0);  // Set bit 0 for overcurrent fault
         }
-        
-        // Cell overvoltage check
-        if (extremaList[i].vmax > Vmaxlimit) {
-            if (xSemaphoreTake(xMutex_Serial, pdMS_TO_TICKS(50)) == pdTRUE) {
-                Serial.printf("[Fault] Stack %d: Cell OV (%.3f V > %.3f V)\n",
-                              i, extremaList[i].vmax, Vmaxlimit);
-                xSemaphoreGive(xMutex_Serial);
-            }
-            return true;
-        }
-        
-        // Cell undervoltage check
-        if (extremaList[i].vmin < Vminlimit) {
-            if (xSemaphoreTake(xMutex_Serial, pdMS_TO_TICKS(50)) == pdTRUE) {
-                Serial.printf("[Fault] Stack %d: Cell UV (%.3f V < %.3f V)\n",
-                              i, extremaList[i].vmin, Vminlimit);
-                xSemaphoreGive(xMutex_Serial);
-            }
-            return true;
-        }
-        
-        // Pack overvoltage check
-        if (extremaList[i].total_voltage > Vmaxlimit_pack) {
-            if (xSemaphoreTake(xMutex_Serial, pdMS_TO_TICKS(50)) == pdTRUE) {
-                Serial.printf("[Fault] Stack %d: Pack OV (%.1f V > %.1f V)\n",
-                              i, extremaList[i].total_voltage, Vmaxlimit_pack);
-                xSemaphoreGive(xMutex_Serial);
-            }
-            return true;
-        }
-        
-        // Pack undervoltage check
-        if (extremaList[i].total_voltage < Vminlimit_pack) {
-            if (xSemaphoreTake(xMutex_Serial, pdMS_TO_TICKS(50)) == pdTRUE) {
-                Serial.printf("[Fault] Stack %d: Pack UV (%.1f V < %.1f V)\n",
-                              i, extremaList[i].total_voltage, Vminlimit_pack);
-                xSemaphoreGive(xMutex_Serial);
-            }
-            return true;
-        }
-        
         // Temperature checks (all thermistors)
         for (uint8_t t = 0; t < bms->NumThermistors; t++) {
             float temp = bms->batteryData_pack[i].gpioTemps[t];
             
-            // Overtemperature check
-            if (temp >= tempMAX) {
-                if (xSemaphoreTake(xMutex_Serial, pdMS_TO_TICKS(50)) == pdTRUE) {
-                    Serial.printf("[Fault] Stack %d, Sensor %d: Over temp (%.1f C >= %.1f C)\n",
-                                  i, t, temp, tempMAX);
-                    xSemaphoreGive(xMutex_Serial);
-                }
-                return true;
-            }
-            
             // Undertemperature check
             if (temp <= tempMIN) {
-                if (xSemaphoreTake(xMutex_Serial, pdMS_TO_TICKS(50)) == pdTRUE) {
-                    Serial.printf("[Fault] Stack %d, Sensor %d: Under temp (%.1f C <= %.1f C)\n",
-                                  i, t, temp, tempMIN);
-                    xSemaphoreGive(xMutex_Serial);
-                }
-                return true;
+                bf_status[i] |= (1 << 1);  // Set bit 1 for undertemperature fault
+            }
+            // Overtemperature check
+            if (temp >= tempMAX) {
+                bf_status[i] |= (1 << 2);  // Set bit 2 for overtemperature fault
             }
         }
+        // Pack undervoltage check
+        if (extremaList[i].total_voltage < Vminlimit_pack) {
+            bf_status[i] |= (1 << 3);  // Set bit 3 for undervoltage fault
+        }
+        // Pack overvoltage check
+        if (extremaList[i].total_voltage > Vmaxlimit_pack) {
+            bf_status[i] |= (1 << 4);  // Set bit 4 for overvoltage fault
+        }
+        // Cell undervoltage check
+        if (extremaList[i].vmin < Vminlimit) {
+            bf_status[i] |= (1 << 5);  // Set bit 5 for cell undervoltage fault
+        }
+        // Cell overvoltage check
+        if (extremaList[i].vmax > Vmaxlimit) {
+            bf_status[i] |= (1 << 6);  // Set bit 6 for cell overvoltage fault
+        }
+        statusBMS[i] = bf_status[i];
+        if (bf_status[i] != 0x00) {
+            faultDetected = true;
+
+        }
     }
+    if (xSemaphoreTake(xMutex_BMS_UART, pdMS_TO_TICKS(300)) == pdTRUE) {
+            bf_system_fault = bms->FaultM_Summary();
+            xSemaphoreGive(xMutex_BMS_UART);
+            system_fault = bf_system_fault;
+            if (bf_system_fault != 0x00) {
+                faultDetected = true;
+            }
+        }
     
-    return false;  // No faults detected
+    
+    return faultDetected;  // No faults detected false
 }
 
-bool checkHardwareFaults() {
+/* bool checkHardwareFaults() {
     if (xSemaphoreTake(xMutex_Serial, pdMS_TO_TICKS(50)) == pdTRUE) {
         Serial.println("\n=== Checking Hardware Faults ===");
         xSemaphoreGive(xMutex_Serial);
@@ -1176,12 +1207,6 @@ bool checkHardwareFaults() {
     // ===== ✅ ล็อก UART สั้นๆ (เฉพาะการอ่าน) =====
     if (xSemaphoreTake(xMutex_BMS_UART, pdMS_TO_TICKS(300)) == pdTRUE) {
         
-        // ✅ Debug: เข้า UART Mutex สำเร็จ
-        /* if (xSemaphoreTake(xMutex_Serial, pdMS_TO_TICKS(50)) == pdTRUE) {
-            Serial.println("[Safety] ✅ UART Mutex acquired successfully");
-            xSemaphoreGive(xMutex_Serial);
-        } */
-        
         // อ่าน Fault จาก Base Devices (BQ79612) - ~6ms
         if (xSemaphoreTake(xMutex_Serial, pdMS_TO_TICKS(50)) == pdTRUE) {
             Serial.println("[Safety] Calling bms->Fault_Summary()...");
@@ -1190,25 +1215,14 @@ bool checkHardwareFaults() {
         
         bms->Fault_Summary(stackFaults);
         
-        /* if (xSemaphoreTake(xMutex_Serial, pdMS_TO_TICKS(50)) == pdTRUE) {
-            Serial.println("[Safety] ✅ bms->Fault_Summary() completed");
-            xSemaphoreGive(xMutex_Serial);
-        } */
-        
         // อ่าน Fault จาก Bridge Device (BQ79600) - ~2ms
         if (xSemaphoreTake(xMutex_Serial, pdMS_TO_TICKS(50)) == pdTRUE) {
             Serial.println("[Safety] Calling bms->FaultM_Summary()...");
             xSemaphoreGive(xMutex_Serial);
         }
         
-        bridgeFault = bms->FaultM_Summary();
+        system_fault = bms->FaultM_Summary();
         
-        // ✅ Debug: แสดง bridgeFault value
-        /* if (xSemaphoreTake(xMutex_Serial, pdMS_TO_TICKS(50)) == pdTRUE) {
-            Serial.printf("[Safety] ✅ bms->FaultM_Summary() returned: 0x%02X\n", bridgeFault);
-            Serial.println("[Safety] checkHardwareFaults completed");
-            xSemaphoreGive(xMutex_Serial);
-        } */
         
         // ← ปลดล็อก UART (รวม ~8ms)
         xSemaphoreGive(xMutex_BMS_UART);
@@ -1248,9 +1262,8 @@ bool checkHardwareFaults() {
                 
                 xSemaphoreGive(xMutex_Serial);
             }
-            
-            hardwareStatusFault |= 0x80;
         }
+
     }
     
     // Check Bridge Device Fault
@@ -1268,7 +1281,7 @@ bool checkHardwareFaults() {
             xSemaphoreGive(xMutex_Serial);
         }
         
-        hardwareStatusFault |= 0x80;
+        //hardwareStatusFault |= 0x80;
     }
     
     if (anyHardwareFault) {
@@ -1282,7 +1295,7 @@ bool checkHardwareFaults() {
     }
     
     return anyHardwareFault;
-}
+} */
 
 bool status_balancing(uint8_t numStacks) {
     int result[MAX_STACKS];
@@ -1443,5 +1456,295 @@ void bms_balancing(uint8_t numStacks) {
                              currentlyBalancingCellsCount[stackIndex],
                              hexThreshold);
         }
+    }
+}
+// ========== Function สำหรับส่ง Fault Alert ==========
+
+void sendFaultAlert(uint8_t fault_type, uint8_t stack_index, float value, float limit) {
+    if (xSemaphoreTake(xMutex_SPI, pdMS_TO_TICKS(50)) == pdTRUE) {
+        struct can_frame faultFrame;
+        faultFrame.can_id = 0x7F0;  // Fault Alert ID
+        faultFrame.can_dlc = 8;
+        
+        faultFrame.data[0] = fault_type;   // Fault type code
+        faultFrame.data[1] = stack_index;  // Stack index
+        
+        // Pack value (scaled * 100)
+        int16_t scaled_value = (int16_t)(value * 100.0f);
+        faultFrame.data[2] = (scaled_value >> 8) & 0xFF;
+        faultFrame.data[3] = scaled_value & 0xFF;
+        
+        // Pack limit (scaled * 100)
+        int16_t scaled_limit = (int16_t)(limit * 100.0f);
+        faultFrame.data[4] = (scaled_limit >> 8) & 0xFF;
+        faultFrame.data[5] = scaled_limit & 0xFF;
+        
+        faultFrame.data[6] = (uint8_t)currentState;  // Current state
+        faultFrame.data[7] = 0x00;  // Reserved
+        
+        mcp2515.sendMessage(&faultFrame);
+        xSemaphoreGive(xMutex_SPI);
+        
+        if (xSemaphoreTake(xMutex_Serial, pdMS_TO_TICKS(50)) == pdTRUE) {
+            Serial.printf("[CAN] 🚨 Fault Alert sent: Type=0x%02X, Stack=%d\n", 
+                          fault_type, stack_index);
+            xSemaphoreGive(xMutex_Serial);
+        }
+    }
+}
+void sendTemperature(uint8_t stack_index) {
+    struct can_frame txFrame;
+    txFrame.can_id  = 0x400 + stack_index;  // 0x400-0x405
+    txFrame.can_dlc = 6;                   // IC + 2 sensors (3×int16)
+
+    if (xSemaphoreTake(xMutex_BMS_Data, pdMS_TO_TICKS(10)) == pdTRUE) {
+        // อ่านค่าอุณหภูมิจาก struct BMS
+        float die    = bms->batteryData_pack[stack_index].dieTemp;
+        float temp1  = bms->batteryData_pack[stack_index].gpioTemps[0];
+        float temp2  = bms->batteryData_pack[stack_index].gpioTemps[1];
+
+        int16_t die_raw   = (int16_t)(die   * 10.0f);  // scale ×10
+        int16_t temp1_raw = (int16_t)(temp1 * 10.0f);
+        int16_t temp2_raw = (int16_t)(temp2 * 10.0f);
+
+        txFrame.data[0] = (die_raw   >> 8) & 0xFF;
+        txFrame.data[1] =  die_raw         & 0xFF;
+        txFrame.data[2] = (temp1_raw >> 8) & 0xFF;
+        txFrame.data[3] =  temp1_raw       & 0xFF;
+        txFrame.data[4] = (temp2_raw >> 8) & 0xFF;
+        txFrame.data[5] =  temp2_raw       & 0xFF;
+
+        xSemaphoreGive(xMutex_BMS_Data);
+    } else {
+        // ถ้าอ่าน BMS data ไม่ได้ ก็ไม่ต้องส่ง
+        return;
+    }
+
+    // ส่ง CAN (Task_CAN ล็อก xMutex_SPI ให้แล้วก่อนเรียกฟังก์ชันนี้)
+    mcp2515.sendMessage(&txFrame);
+}
+void sendCellVoltages(uint8_t stack_index, uint8_t cell_group) {
+    struct can_frame txFrame;
+    
+    uint8_t offset = stack_index * 4 + cell_group;
+    txFrame.can_id = 0x600 + offset;  // 0x600-0x617
+    txFrame.can_dlc = 8;
+    
+    uint8_t startCell = cell_group * 4;
+    
+    // ล็อก BMS Data Mutex
+    if (xSemaphoreTake(xMutex_BMS_Data, pdMS_TO_TICKS(10)) == pdTRUE) {
+        
+        for (uint8_t i = 0; i < 4; i++) {
+            uint8_t cellIdx = startCell + i;
+            uint16_t voltage_mv = 0;
+            
+            if (cellIdx < bms->batteryData_pack[stack_index].numCells) {
+                voltage_mv = (uint16_t)(bms->batteryData_pack[stack_index].cells[cellIdx].voltage * 1000.0f);
+            }
+            
+            txFrame.data[i*2] = (voltage_mv >> 8) & 0xFF;
+            txFrame.data[i*2 + 1] = voltage_mv & 0xFF;
+        }
+        
+        xSemaphoreGive(xMutex_BMS_Data);
+        
+        // ส่ง CAN (SPI Mutex ล็อกจาก Task_CAN แล้ว)
+        mcp2515.sendMessage(&txFrame);
+    }
+}
+void sendStackSummary(uint8_t stack_index) {
+    struct can_frame txFrame;
+    txFrame.can_id  = 0x200 + stack_index;  // 0x200-0x205
+    txFrame.can_dlc = 8;
+
+    // อ่านค่าจาก extremaList ภายใต้ mutex
+    float total_voltage = 0.0f;
+    float current       = 0.0f;
+    float vmin          = 0.0f;
+    float vmax          = 0.0f;
+
+    if (xSemaphoreTake(xMutex_BMS_Data, pdMS_TO_TICKS(500)) == pdTRUE) {
+        total_voltage = extremaList[stack_index].total_voltage;   // V
+        current       = extremaList[stack_index].current;         // A
+        vmin          = extremaList[stack_index].vmin;            // V
+        vmax          = extremaList[stack_index].vmax;            // V
+        xSemaphoreGive(xMutex_BMS_Data);
+    } else {
+        // ถ้าอ่านไม่ได้ ใส่ศูนย์ไว้ก่อน
+        total_voltage = 0.0f;
+        current       = 0.0f;
+        vmin          = 0.0f;
+        vmax          = 0.0f;
+    }
+
+    // แปลงค่าเป็นสเกลตามที่คุยกัน
+    uint16_t total_mv_10 = (uint16_t)(total_voltage * 100.0f);  // V -> 0.01V
+    int16_t  current_10  = (int16_t)(current * 10.0f);          // A -> 0.1A
+    uint16_t vmin_mv     = (uint16_t)(vmin * 1000.0f);          // V -> mV
+    uint16_t vmax_mv     = (uint16_t)(vmax * 1000.0f);          // V -> mV
+
+    // Pack big-endian
+    txFrame.data[0] = (total_mv_10 >> 8) & 0xFF;
+    txFrame.data[1] =  total_mv_10       & 0xFF;
+
+    txFrame.data[2] = (current_10 >> 8) & 0xFF;
+    txFrame.data[3] =  current_10       & 0xFF;
+
+    txFrame.data[4] = (vmin_mv >> 8) & 0xFF;
+    txFrame.data[5] =  vmin_mv       & 0xFF;
+
+    txFrame.data[6] = (vmax_mv >> 8) & 0xFF;
+    txFrame.data[7] =  vmax_mv       & 0xFF;
+
+    // การล็อก SPI ทำใน Task_CAN แล้ว ก่อนเรียกฟังก์ชันนี้
+    mcp2515.sendMessage(&txFrame);
+}
+// ----------------------
+// CONFIG FROM 0x7E0
+// ----------------------
+bool processConfigFrame_7E0(const struct can_frame &frame) {
+    if (frame.can_id != 0x7E0 || frame.can_dlc < 1) {
+        return false;
+    }
+
+    uint8_t cmd = frame.data[0];
+
+    // 1) อ่าน buffer ปัจจุบันจาก BMSConfigManager
+    //    ใช้ buffer_prot_limits แทน prot_limits โดยเริ่มจากค่า prot_limits ปัจจุบัน
+    ProtectionLimits tmp = configManager.getProtectionLimits();  // base จากของจริง
+    // คัดลอกไป buffer ภายใน (ตัวแปร private)
+    // เราใช้ setProtectionLimits() กับ flag "Hot Reload" อยู่แล้วสำหรับของจริง
+    // แต่สำหรับ buffer จาก esp1_main จะใช้ tmp แล้วค่อย copy ลง buffer_prot_limits ด้วยตัวเอง
+
+    // NOTE: เราจะเขียนค่าลง buffer_prot_limits ผ่าน interface ใหม่ด้านล่าง
+
+    switch (cmd) {
+        case 0x10: { // temp_max (0.1°C)
+            if (frame.can_dlc >= 3) {
+                int16_t v = (int16_t)((frame.data[1] << 8) | frame.data[2]);
+                tmp.temp_max = v / 10.0f;
+            }
+            break;
+        }
+        case 0x11: { // temp_min
+            if (frame.can_dlc >= 3) {
+                int16_t v = (int16_t)((frame.data[1] << 8) | frame.data[2]);
+                tmp.temp_min = v / 10.0f;
+            }
+            break;
+        }
+        case 0x12: { // cell_v_max (mV)
+            if (frame.can_dlc >= 3) {
+                uint16_t v = (uint16_t)((frame.data[1] << 8) | frame.data[2]);
+                tmp.cell_v_max = v / 1000.0f;
+            }
+            break;
+        }
+        case 0x13: { // cell_v_min (mV)
+            if (frame.can_dlc >= 3) {
+                uint16_t v = (uint16_t)((frame.data[1] << 8) | frame.data[2]);
+                tmp.cell_v_min = v / 1000.0f;
+            }
+            break;
+        }
+        case 0x14: { // pack_v_max (0.1V)
+            if (frame.can_dlc >= 3) {
+                uint16_t v = (uint16_t)((frame.data[1] << 8) | frame.data[2]);
+                tmp.pack_v_max = v / 10.0f;
+            }
+            break;
+        }
+        case 0x15: { // pack_v_min
+            if (frame.can_dlc >= 3) {
+                uint16_t v = (uint16_t)((frame.data[1] << 8) | frame.data[2]);
+                tmp.pack_v_min = v / 10.0f;
+            }
+            break;
+        }
+        case 0x16: { // current_max (0.1A)
+            if (frame.can_dlc >= 3) {
+                uint16_t v = (uint16_t)((frame.data[1] << 8) | frame.data[2]);
+                tmp.current_max = v / 10.0f;
+            }
+            break;
+        }
+        case 0x17: { // volt_diff_balance (mV)
+            if (frame.can_dlc >= 3) {
+                uint16_t v = (uint16_t)((frame.data[1] << 8) | frame.data[2]);
+                tmp.volt_diff_balance = v / 1000.0f;
+            }
+            break;
+        }
+        case 0x21: {
+            // OK: นำ buffer ปัจจุบันไปใช้กับระบบ (ไม่เซฟ flash)
+            ProtectionLimits currentBuf = configManager.getProtectionLimits();
+            if (!configManager.setProtectionLimits(currentBuf)) {
+                return false;
+            }
+
+            applyConfigToGlobals();
+
+            if (xSemaphoreTake(xMutex_Serial, pdMS_TO_TICKS(50)) == pdTRUE) {
+                Serial.println("[Config] Protection limits APPLIED (OK command, no flash)");
+                xSemaphoreGive(xMutex_Serial);
+            }
+            return true;
+        }
+
+        case 0x22: {
+            // SAVE: เซฟ prot_limits ที่ใช้อยู่ตอนนี้ลง flash
+            if (!configManager.saveToFlash()) {
+                while(1) {
+                    if (xSemaphoreTake(xMutex_Serial, pdMS_TO_TICKS(50)) == pdTRUE) {
+                        Serial.println("[Config] Protection limits SAVED to Flash===========================");
+                        xSemaphoreGive(xMutex_Serial);
+                    }
+                }
+                
+                return false;
+            }
+            if (xSemaphoreTake(xMutex_Serial, pdMS_TO_TICKS(50)) == pdTRUE) {
+                Serial.println("[Config] Protection limits SAVED to Flash");
+                xSemaphoreGive(xMutex_Serial);
+            }
+            return true;
+        }
+        default:
+            return false;
+    }
+
+    // 2) แค่ update buffer (prot_limits ใน RAM) ยังไม่ save จริง
+    //    ใช้ setProtectionLimits() ซึ่ง validate ให้อยู่แล้ว แต่จะถือว่าเป็น "Hot Reload" ของ buffer
+    if (!configManager.setProtectionLimits(tmp)) {
+        return false;
+    }
+
+    // Debug: ดู buffer ปัจจุบัน
+    const ProtectionLimits &p = configManager.getProtectionLimits();
+    if (xSemaphoreTake(xMutex_Serial, pdMS_TO_TICKS(50)) == pdTRUE) {
+        Serial.println("[Config] Current ProtectionLimits (RAM buffer):");
+        Serial.printf("  temp_max = %.1f\n", p.temp_max);
+        Serial.printf("  temp_min = %.1f\n", p.temp_min);
+        Serial.printf("  cell_v_max = %.3f\n", p.cell_v_max);
+        Serial.printf("  cell_v_min = %.3f\n", p.cell_v_min);
+        Serial.printf("  pack_v_max = %.1f\n", p.pack_v_max);
+        Serial.printf("  pack_v_min = %.1f\n", p.pack_v_min);
+        Serial.printf("  current_max = %.1f\n", p.current_max);
+        Serial.printf("  volt_diff_balance = %.3f\n", p.volt_diff_balance);
+        Serial.println();
+        xSemaphoreGive(xMutex_Serial);
+    }
+
+    return true;
+}
+void wipeBmsConfigNVS() {
+    Preferences prefs;
+    if (prefs.begin("bms_config", false)) {
+        prefs.clear();   // ลบ key ทั้งหมดใน namespace นี้
+        prefs.end();
+        Serial.println(">>> WIPED NVS: bms_config <<<");
+    } else {
+        Serial.println("Failed to open NVS for wipe");
     }
 }

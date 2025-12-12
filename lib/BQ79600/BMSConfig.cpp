@@ -10,7 +10,7 @@ BMSConfigManager::BMSConfigManager() {
 
 void BMSConfigManager::setDefaults() {
     // Hardware Config (float values)
-    hw_config.num_segments = 1;
+    hw_config.num_segments = 3;
     hw_config.num_cells_series = 10;
     hw_config.num_thermistors = 2;
     hw_config.shunt_resistance = 1.5f;  // 1.5 mΩ
@@ -23,7 +23,7 @@ void BMSConfigManager::setDefaults() {
     prot_limits.cell_v_min = 3.1f;
     prot_limits.pack_v_max = 43.0f;
     prot_limits.pack_v_min = 32.0f;
-    prot_limits.current_max = 100.0f;
+    prot_limits.current_max = 50.0f;
     prot_limits.volt_diff_balance = 0.05f;
     prot_limits.crc = 0;
     
@@ -74,36 +74,87 @@ bool BMSConfigManager::initialize() {
 }
 
 bool BMSConfigManager::loadFromFlash() {
-   // ========== Step 1: เปิด NVS (Namespace) ==========
+    bool hw_ok = false;
+    bool pl_ok = false;
+
     if (!prefs.begin("bms_config", true)) {  // read-only
         Serial.println("Failed to open NVS");
         return false;
     }
     
+    // ----- HW CONFIG -----
     size_t len = prefs.getBytes("hw_config", &hw_config, sizeof(hw_config));
-    if (len != sizeof(hw_config)) {
-        prefs.end();
-        return false;
+    if (len == sizeof(hw_config)) {
+        uint16_t crc = crcHardwareConfigPayload();
+        Serial.printf("[Flash] HW CRC (stored) = 0x%04X, (calc) = 0x%04X\n",
+                      hw_config.crc, crc);
+        if (crc == hw_config.crc) {
+            hw_ok = true;
+        } else {
+            Serial.println("HW Config CRC mismatch!");
+        }
+    } else {
+        Serial.println("HW Config not found or size mismatch");
     }
-    
-    uint16_t crc = calculateCRC(&hw_config, sizeof(hw_config) - 2);
-    if (crc != hw_config.crc) {
-        Serial.println("HW Config CRC mismatch!");
-        prefs.end();
-        return false;
-    }
-    
+
+    // ----- PROTECTION LIMITS -----
     len = prefs.getBytes("prot_limits", &prot_limits, sizeof(prot_limits));
     if (len == sizeof(prot_limits)) {
-        crc = calculateCRC(&prot_limits, sizeof(prot_limits) - 2);
-        if (crc != prot_limits.crc) {
+        // debug ค่า + CRC จากของที่เพิ่งอ่านมา
+        Serial.println("[Flash] Loaded ProtectionLimits from Flash (before CRC check):");
+        Serial.printf("  Temp Max      : %.1f C\n", prot_limits.temp_max);
+        Serial.printf("  Temp Min      : %.1f C\n", prot_limits.temp_min);
+        Serial.printf("  Cell V Max    : %.3f V\n", prot_limits.cell_v_max);
+        Serial.printf("  Cell V Min    : %.3f V\n", prot_limits.cell_v_min);
+        Serial.printf("  Pack V Max    : %.1f V\n", prot_limits.pack_v_max);
+        Serial.printf("  Pack V Min    : %.1f V\n", prot_limits.pack_v_min);
+        Serial.printf("  Current Max   : %.1f A\n", prot_limits.current_max);
+        Serial.printf("  Balance Diff  : %.3f V\n", prot_limits.volt_diff_balance);
+
+        uint16_t crc = crcProtectionLimitsPayload();
+        Serial.printf("  PL CRC (stored) : 0x%04X\n", prot_limits.crc);
+        Serial.printf("  PL CRC (calc)   : 0x%04X\n", crc);
+
+        if (crc == prot_limits.crc) {
+            pl_ok = true;
+        } else {
             Serial.println("Protection Limits CRC mismatch!");
-            prefs.end();
-            return false;
         }
+    } else {
+        Serial.println("Protection Limits not found or size mismatch");
     }
-    
+
     prefs.end();
+
+    // ถ้าไม่มีอะไรใช้ได้เลย → ให้ initialize() ไปใช้ defaults ทั้งคู่
+    if (!hw_ok && !pl_ok) {
+        return false;
+    }
+
+    // ถ้า HW เสียแต่ PL ดี → ใช้ default HW แต่เก็บ PL จาก Flash
+    if (!hw_ok && pl_ok) {
+        Serial.println("Using DEFAULT HardwareConfig, but loaded ProtectionLimits from Flash");
+        hw_config.num_segments     = 3;
+        hw_config.num_cells_series = 10;
+        hw_config.num_thermistors  = 2;
+        hw_config.shunt_resistance = 1.5f;
+        hw_config.crc              = 0; // จะถูกคำนวณใหม่ตอน saveToFlash()
+    }
+
+    // ถ้า PL เสียแต่ HW ดี → ใช้ default PL แต่เก็บ HW จาก Flash
+    if (hw_ok && !pl_ok) {
+        Serial.println("Using DEFAULT ProtectionLimits, but loaded HardwareConfig from Flash");
+        prot_limits.temp_max          = 35.0f;
+        prot_limits.temp_min          = 23.0f;
+        prot_limits.cell_v_max        = 4.2f;
+        prot_limits.cell_v_min        = 3.1f;
+        prot_limits.pack_v_max        = 43.0f;
+        prot_limits.pack_v_min        = 32.0f;
+        prot_limits.current_max       = 50.0f;
+        prot_limits.volt_diff_balance = 0.05f;
+        prot_limits.crc               = 0; // จะถูกคำนวณใหม่ตอน saveToFlash()
+    }
+
     return true;
 }
 
@@ -112,13 +163,36 @@ bool BMSConfigManager::saveToFlash() {
         Serial.println("Failed to open NVS for writing");
         return false;
     }
-    
-    hw_config.crc = calculateCRC(&hw_config, sizeof(hw_config) - 2);
-    prot_limits.crc = calculateCRC(&prot_limits, sizeof(prot_limits) - 2);
-    
-    prefs.putBytes("hw_config", &hw_config, sizeof(hw_config));
+
+    // Debug ก่อนคำนวณ CRC
+    Serial.println("[Flash] Saving to Flash with current values:");
+    Serial.println("  HW Config:");
+    Serial.printf("    Segments      : %d\n", hw_config.num_segments);
+    Serial.printf("    Cells/Series  : %d\n", hw_config.num_cells_series);
+    Serial.printf("    Thermistors   : %d\n", hw_config.num_thermistors);
+    Serial.printf("    Shunt R       : %.3f Ω\n", hw_config.shunt_resistance);
+
+    Serial.println("  Protection Limits:");
+    Serial.printf("    Temp Max      : %.1f °C\n", prot_limits.temp_max);
+    Serial.printf("    Temp Min      : %.1f °C\n", prot_limits.temp_min);
+    Serial.printf("    Cell V Max    : %.3f V\n", prot_limits.cell_v_max);
+    Serial.printf("    Cell V Min    : %.3f V\n", prot_limits.cell_v_min);
+    Serial.printf("    Pack V Max    : %.1f V\n", prot_limits.pack_v_max);
+    Serial.printf("    Pack V Min    : %.1f V\n", prot_limits.pack_v_min);
+    Serial.printf("    Current Max   : %.1f A\n", prot_limits.current_max);
+    Serial.printf("    Balance Diff  : %.3f V\n", prot_limits.volt_diff_balance);
+
+    // คำนวณ CRC จากค่าปัจจุบัน
+    hw_config.crc   = crcHardwareConfigPayload();
+    prot_limits.crc = crcProtectionLimitsPayload();
+
+    Serial.printf("  HW CRC          : 0x%04X\n", hw_config.crc);
+    Serial.printf("  PL CRC          : 0x%04X\n", prot_limits.crc);
+
+    // เขียนลง NVS
+    prefs.putBytes("hw_config",   &hw_config,   sizeof(hw_config));
     prefs.putBytes("prot_limits", &prot_limits, sizeof(prot_limits));
-    
+
     prefs.end();
     Serial.println("Config saved to Flash");
     return true;
@@ -186,6 +260,26 @@ uint16_t BMSConfigManager::calculateCRC(const void* data, size_t len) {
     }
     
     return crc;
+}
+uint16_t BMSConfigManager::crcHardwareConfigPayload() {
+    // ไม่รวม crc เอง
+    return calculateCRC(&hw_config.num_segments,
+                        sizeof(hw_config.num_segments) +
+                        sizeof(hw_config.num_cells_series) +
+                        sizeof(hw_config.num_thermistors) +
+                        sizeof(hw_config.shunt_resistance));
+}
+
+uint16_t BMSConfigManager::crcProtectionLimitsPayload() {
+    return calculateCRC(&prot_limits.temp_max,
+                        sizeof(prot_limits.temp_max) +
+                        sizeof(prot_limits.temp_min) +
+                        sizeof(prot_limits.cell_v_max) +
+                        sizeof(prot_limits.cell_v_min) +
+                        sizeof(prot_limits.pack_v_max) +
+                        sizeof(prot_limits.pack_v_min) +
+                        sizeof(prot_limits.current_max) +
+                        sizeof(prot_limits.volt_diff_balance));
 }
 
 bool BMSConfigManager::processCANCommand(uint16_t can_id, const uint8_t* data, uint8_t len) {

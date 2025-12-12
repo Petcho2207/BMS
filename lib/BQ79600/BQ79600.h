@@ -4,7 +4,7 @@
 #define MAX_STACKS 6                // num stack maximum
 #define MAX_CELLS_PER_STACK 16      // num cell maximum per stack
 #define MAX_TEMPS_PER_STACK 2       // num temp sensor maximum per stack
-#define AVERAGE_WINDOW 2          // rolling average  size
+#define AVERAGE_WINDOW 1          // rolling average  size
 
 #include <Arduino.h>
 #include "CRC16.h"
